@@ -1,0 +1,6 @@
+{
+  "name": "Nexus AI",
+  "description": "Multi-Agent KI-Chat-Studio mit lokalem GGUF/llama.cpp Support, Hugging Face Download-Manager, Web-Suche, Scraper und Code-Sandbox.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

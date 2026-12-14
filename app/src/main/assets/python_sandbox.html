@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+    <meta charset="UTF-8" />
+    <title>Nexus Python Compiler Sandbox</title>
+</head>
+<body>
+<script>
+(function () {
+    const PYODIDE_CANDIDATES = [
+        "https://cdn.jsdelivr.net/pyodide/v314.0.8/full/pyodide.js",
+        "https://cdn.jsdelivr.net/pyodide/v0.27.5/full/pyodide.js",
+        "https://cdn.jsdelivr.net/pyodide/v0.26.4/full/pyodide.js"
+    ];
+
+    let pyodideInstance = null;
+    let initPromise = null;
+    let micropipModule = null;
+
+    function loadScript(url) {
+        return new Promise((resolve, reject) => {
+            const script = document.createElement("script");
+            script.src = url;
+            script.async = true;
+            script.onload = () => resolve(url);
+            script.onerror = () => reject(new Error("Konnte Pyodide nicht laden: " + url));
+            document.head.appendChild(script);
+        });
+    }
+
+    async function ensurePyodideReady() {
+        if (pyodideInstance) return pyodideInstance;
+        if (initPromise) return initPromise;
+
+        initPromise = (async () => {
+            let loadedUrl = null;
+            let lastErr = null;
+            for (const candidate of PYODIDE_CANDIDATES) {
+                try {
+                    loadedUrl = await loadScript(candidate);
+                    break;
+                } catch (e) {
+                    lastErr = e;
+                }
+            }
+            if (!loadedUrl || typeof loadPyodide !== "function") {
+                throw lastErr || new Error("Pyodide CDN nicht erreichbar (Internetverbindung prüfen).");
+            }
+
+            const indexURL = loadedUrl.substring(0, loadedUrl.lastIndexOf("/") + 1);
+            const py = await loadPyodide({ indexURL });
+            await py.loadPackage("micropip");
+            micropipModule = py.pyimport("micropip");
+            pyodideInstance = py;
+            return py;
+        })();
+
+        try {
+            return await initPromise;
+        } catch (err) {
+            initPromise = null;
+            throw err;
+        }
+    }
+
+    function decodeUtf8Base64(b64) {
+        const binary = atob(b64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) {
+            bytes[i] = binary.charCodeAt(i);
+        }
+        return new TextDecoder("utf-8").decode(bytes);
+    }
+
+    function extractHeaderPipPackages(code) {
+        const pkgs = [];
+        const lines = code.split(/\r?\n/);
+        for (const line of lines.slice(0, 20)) {
+            const m = line.match(/^\s*#\s*(?:pip|requirements|packages)\s*:\s*(.+)$/i);
+            if (m && m[1]) {
+                const items = m[1].split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
+                pkgs.push(...items);
+            }
+        }
+        return pkgs;
+    }
+
+    window.compileAndRunPython = async function (requestId, codeBase64, extraPackagesJson) {
+        const startTime = performance.now();
+        const installedPackages = [];
+
+        try {
+            const code = decodeUtf8Base64(codeBase64);
+            const explicitPackages = JSON.parse(extraPackagesJson || "[]");
+            const headerPackages = extractHeaderPipPackages(code);
+            const py = await ensurePyodideReady();
+
+            // 1. Real Python AST / Bytecode Compilation Check
+            py.globals.set("__nexus_source__", code);
+            const compileCheckJson = await py.runPythonAsync(`
+import ast, json, sys
+
+__nexus_compile_err__ = None
+__nexus_imports__ = []
+try:
+    compile(__nexus_source__, "<sandbox.py>", "exec")
+    tree = ast.parse(__nexus_source__, filename="<sandbox.py>")
+    stdlib = getattr(sys, "stdlib_module_names", set())
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".")[0]
+                if top and top not in stdlib:
+                    found.append(top)
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            top = node.module.split(".")[0]
+            if top and top not in stdlib:
+                found.append(top)
+    __nexus_imports__ = list(dict.fromkeys(found))
+except SyntaxError as e:
+    __nexus_compile_err__ = f"SyntaxError in Zeile {e.lineno}, Spalte {e.offset}: {e.msg}"
+except Exception as e:
+    __nexus_compile_err__ = f"{type(e).__name__}: {e}"
+
+json.dumps({"error": __nexus_compile_err__, "imports": __nexus_imports__})
+            `);
+
+            const compileCheck = JSON.parse(compileCheckJson);
+            if (compileCheck.error) {
+                const elapsed = Math.round(performance.now() - startTime);
+                window.AndroidPythonBridge.onResult(requestId, JSON.stringify({
+                    stdout: "",
+                    returnValue: "",
+                    error: compileCheck.error,
+                    durationMs: elapsed,
+                    installedPackages: []
+                }));
+                return;
+            }
+
+            // 2. Load Pyodide-built scientific/C-extension packages automatically from imports
+            try {
+                await py.loadPackagesFromImports(code);
+            } catch (e) {
+                // Non-fatal: some imports may be pure-Python PyPI wheels installed below via micropip
+            }
+
+            // 3. Install remaining external PyPI libraries via micropip
+            const requested = Array.from(new Set([
+                ...explicitPackages,
+                ...headerPackages,
+                ...(compileCheck.imports || [])
+            ])).filter(Boolean);
+
+            for (const pkg of requested) {
+                const importName = pkg.split(/[=<>!~\[]/)[0].trim().replace(/-/g, "_");
+                py.globals.set("__nexus_check_mod__", importName);
+                const alreadyAvailable = await py.runPythonAsync(`
+import importlib.util
+importlib.util.find_spec(__nexus_check_mod__) is not None
+                `);
+                if (!alreadyAvailable) {
+                    await micropipModule.install(pkg);
+                    installedPackages.push(pkg);
+                } else if (explicitPackages.includes(pkg) || headerPackages.includes(pkg) || (compileCheck.imports || []).includes(pkg)) {
+                    installedPackages.push(pkg);
+                }
+            }
+
+            // 4. Execute compiled Python bytecode capturing stdout, stderr, and last expression value
+            const execJson = await py.runPythonAsync(`
+import ast, io, json, sys, traceback
+
+_stdout = io.StringIO()
+_stderr = io.StringIO()
+_old_out, _old_err = sys.stdout, sys.stderr
+sys.stdout, sys.stderr = _stdout, _stderr
+
+_return_val = ""
+_runtime_err = None
+_ns = {"__name__": "__main__"}
+
+try:
+    _tree = ast.parse(__nexus_source__, filename="<sandbox.py>")
+    if _tree.body and isinstance(_tree.body[-1], ast.Expr):
+        _last_expr = ast.Expression(_tree.body.pop().value)
+        _body_mod = ast.Module(body=_tree.body, type_ignores=[])
+        exec(compile(_body_mod, "<sandbox.py>", "exec"), _ns)
+        _val = eval(compile(_last_expr, "<sandbox.py>", "eval"), _ns)
+        if _val is not None:
+            _return_val = repr(_val)
+    else:
+        exec(compile(_tree, "<sandbox.py>", "exec"), _ns)
+except Exception:
+    _runtime_err = traceback.format_exc()
+finally:
+    sys.stdout, sys.stderr = _old_out, _old_err
+
+_out_text = _stdout.getvalue().strip()
+_err_text = _stderr.getvalue().strip()
+if _err_text:
+    _out_text = (_out_text + "\\n" + _err_text).strip()
+
+json.dumps({
+    "stdout": _out_text,
+    "returnValue": _return_val,
+    "error": _runtime_err
+})
+            `);
+
+            const execRes = JSON.parse(execJson);
+            const elapsed = Math.round(performance.now() - startTime);
+            window.AndroidPythonBridge.onResult(requestId, JSON.stringify({
+                stdout: execRes.stdout || "",
+                returnValue: execRes.returnValue || "",
+                error: execRes.error || null,
+                durationMs: elapsed,
+                installedPackages: installedPackages
+            }));
+        } catch (err) {
+            const elapsed = Math.round(performance.now() - startTime);
+            window.AndroidPythonBridge.onResult(requestId, JSON.stringify({
+                stdout: "",
+                returnValue: "",
+                error: err && err.message ? err.message : String(err),
+                durationMs: elapsed,
+                installedPackages: installedPackages
+            }));
+        }
+    };
+})();
+</script>
+</body>
+</html>
